@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -39,6 +40,7 @@ class TranscriptEvent(BaseModel):
 class RunResponse(BaseModel):
     mode: str
     stop_reason: str
+    answer_text: str = ""
     transcript: list[TranscriptEvent]
 
 
@@ -108,7 +110,6 @@ HTML = """
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
-$('cwd').value = '';
 async function request(path, options) {
   const response = await fetch(path, options);
   const text = await response.text();
@@ -117,9 +118,28 @@ async function request(path, options) {
   if (!response.ok) throw new Error(JSON.stringify(data, null, 2));
   return data;
 }
+function renderRun(data) {
+  const summary = [
+    `Mode: ${data.mode}`,
+    `Stop reason: ${data.stop_reason}`,
+    '',
+    'Assistant text:',
+    data.answer_text || '(no assistant text chunks captured)',
+    '',
+    'Full ACP transcript:',
+    JSON.stringify(data.transcript, null, 2)
+  ];
+  return summary.join('\\n');
+}
+async function probeEnvironment() {
+  const data = await request('/api/probe');
+  if (!$('cwd').value && data.default_cwd) $('cwd').value = data.default_cwd;
+  if (data.recommended_command) $('command').value = JSON.stringify(data.recommended_command);
+  return data;
+}
 $('probe').onclick = async () => {
   $('output').textContent = 'Probing...';
-  try { $('output').textContent = JSON.stringify(await request('/api/probe'), null, 2); }
+  try { $('output').textContent = JSON.stringify(await probeEnvironment(), null, 2); }
   catch (error) { $('output').textContent = String(error); }
 };
 $('run').onclick = async () => {
@@ -138,13 +158,18 @@ $('run').onclick = async () => {
       headers: {'content-type': 'application/json'},
       body: JSON.stringify(body)
     });
-    $('output').textContent = JSON.stringify(data, null, 2);
+    $('output').textContent = renderRun(data);
   } catch (error) {
     $('output').textContent = String(error);
   } finally {
     $('run').disabled = false;
   }
 };
+probeEnvironment().then((data) => {
+  $('output').textContent = `Ready. Adapter available: ${data.adapter_available}. ${data.auth_hint}`;
+}).catch((error) => {
+  $('output').textContent = `Ready, but environment probe failed: ${error}`;
+});
 </script>
 </body>
 </html>
@@ -158,13 +183,27 @@ def index() -> str:
 
 @app.get("/api/probe")
 def probe() -> dict[str, Any]:
+    codex_acp_path = shutil.which("codex-acp")
+    npx_path = shutil.which("npx")
+    recommended_command = ["codex-acp"] if codex_acp_path else DEFAULT_CODEX_ACP_COMMAND
+    adapter_available = bool(codex_acp_path or npx_path)
+    has_env_auth = bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("CODEX_API_KEY"))
+    auth_hint = (
+        "Environment API key detected. Codex may also use an existing ChatGPT/Codex login."
+        if has_env_auth
+        else "No OPENAI_API_KEY/CODEX_API_KEY in this server environment. Codex mode can still work if codex-acp finds an existing ChatGPT/Codex login; otherwise authenticate Codex or export a key before starting the UI."
+    )
     return {
         "default_command": DEFAULT_CODEX_ACP_COMMAND,
-        "codex_acp_on_path": shutil.which("codex-acp"),
-        "npx_on_path": shutil.which("npx"),
+        "recommended_command": recommended_command,
+        "default_cwd": str(Path.cwd()),
+        "adapter_available": adapter_available,
+        "codex_acp_on_path": codex_acp_path,
+        "npx_on_path": npx_path,
         "node_on_path": shutil.which("node"),
         "has_openai_api_key": bool(os.environ.get("OPENAI_API_KEY")),
         "has_codex_api_key": bool(os.environ.get("CODEX_API_KEY")),
+        "auth_hint": auth_hint,
     }
 
 
@@ -213,7 +252,10 @@ def run_mock_agent(prompt: str) -> RunResponse:
         ),
         TranscriptEvent(direction="agent->client", id=2, payload={"stopReason": "end_turn"}),
     ]
-    return RunResponse(mode="mock", stop_reason="end_turn", transcript=transcript)
+    answer_text = "Mock Codex ACP agent received: " + prompt
+    return RunResponse(
+        mode="mock", stop_reason="end_turn", answer_text=answer_text, transcript=transcript
+    )
 
 
 async def run_codex_agent(
@@ -231,6 +273,7 @@ async def run_codex_agent(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=abs_cwd,
+        start_new_session=True,
     )
     if process.stdin is None or process.stdout is None:
         raise RuntimeError("Failed to open stdio pipes to Codex ACP process")
@@ -327,18 +370,33 @@ async def run_codex_agent(
         )
         prompt_result = await read_until_response(prompt_id)
         stop_reason = str(prompt_result.get("stopReason", "unknown"))
-        return RunResponse(mode="codex", stop_reason=stop_reason, transcript=transcript)
+        answer_text = "".join(event.text or "" for event in transcript)
+        return RunResponse(
+            mode="codex",
+            stop_reason=stop_reason,
+            answer_text=answer_text,
+            transcript=transcript,
+        )
     except asyncio.TimeoutError as exc:
         raise TimeoutError(
             f"Timed out waiting for Codex ACP after {timeout_seconds} seconds"
         ) from exc
     finally:
+        if not stdin.is_closing():
+            stdin.close()
         if process.returncode is None:
-            process.terminate()
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             try:
                 await asyncio.wait_for(process.wait(), timeout=3)
             except asyncio.TimeoutError:
-                process.kill()
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await process.wait()
 
 
 def event_from_agent_message(message: dict[str, Any]) -> TranscriptEvent:
